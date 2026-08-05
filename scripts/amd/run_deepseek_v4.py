@@ -203,8 +203,13 @@ def _prepare_spmd(args: ScriptArgs):
             "--tensor-model-parallel-size 1 " "--pipeline-model-parallel-size 1 " "--expert-model-parallel-size 1 "
         )
     elif actor_num_nodes == 1 and args.model_name == "DeepSeek-V4-Flash-FP8":
+        # EP must be 1 here. convert_hf_to_torch_dist.py treats --pipeline-model-parallel-size 1
+        # as "unset" and auto-derives PP from the world size (43 layers, 8 ranks -> PP=8), so
+        # asking for EP=8 as well makes ETP*EP*PP = 64 and Megatron rejects a world size of 8.
+        # Conversion parallelism does not have to match training: torch_dist reshards on load,
+        # which is what the 4-layer branch above already relies on.
         extra_args += (
-            "--tensor-model-parallel-size 1 " "--pipeline-model-parallel-size 1 " "--expert-model-parallel-size 8 "
+            "--tensor-model-parallel-size 1 " "--pipeline-model-parallel-size 1 " "--expert-model-parallel-size 1 "
         )
     else:
         raise NotImplementedError(

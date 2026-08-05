@@ -1,0 +1,196 @@
+# MXFP8 on ROCm — enablement plan
+
+**Target:** gfx950 (MI350X / MI355X). CDNA3 is out of scope — no hardware MX matmul.
+
+**Summary:** the kernels exist. SGLang already ships native MXFP8 dense-linear and
+routed-MoE kernels for CDNA4, TransformerEngine's MXFP8 GEMM already works on ROCm and
+is 1.34× BF16, and Miles' own MXFP8 machinery — the quantizer, the per-sync
+re-quantization, the precision-control matchers — already produces byte-correct MXFP8 on
+gfx950 with no code changes. What is missing is the enablement around them: one
+environment variable, two architecture gates, the AMD reference script, and CI coverage.
+This document scopes that work.
+
+Everything below was measured on 8× MI355X (`gfx950:sramecc+:xnack-`, capability `(9, 5)`)
+running ROCm 7.2, torch 2.9.1+rocm7.2.0, TransformerEngine 2.17.0+4d950f4b (ROCm build),
+sglang-miles 0.5.15.dev1133+g3003d70f6, Miles @ 93e71d6a6. Reproductions in §5.
+
+---
+
+## 1. Where things stand
+
+| Component | State on gfx950 |
+|---|---|
+| **Miles MXFP8 quantizer** (`miles/utils/mxfp8.py`) | Works unmodified. Produces `(N, K)` `float8_e4m3fn` + compact, unswizzled `(N, K/32)` `uint8` scales — exactly the layout SGLang's gfx95 kernel asserts. |
+| **R2 rounding rule** | E8M0 ROUND\_UP verified byte-exact against an independent OCP reference (random / zeros / bf16-max / subnormal). |
+| **Byte-equality harness** (`tests/fast-gpu/test_mxfp8_quantizer.py`) | **108/108 pass on ROCm**, `rtol=atol=0`, in 1.0 s. Currently `disabled=` and registered CUDA-only. |
+| **SGLang dense linear** | Native gfx95 kernel: `sglang/kernels/ops/quantization/mxfp8_amd_gfx95.py`, `tl.dot_scaled` on FP8 + E8M0 with no load-time weight reformat. |
+| **SGLang routed MoE** | Native gfx95 kernel: `sglang/kernels/ops/moe/mxfp8_moe_amd_gfx95.py`, single grouped `tl.dot_scaled`; activations quantized once rather than `top_k` times. Wired at `srt/layers/moe/moe_runner/triton.py:86,183`; capability gate at `srt/layers/quantization/fp8.py:287`. |
+| **Triton lowering** | `tl.dot_scaled(e4m3, e8m0)` emits `v_mfma_scale_f32_32x32x64_f8f6f4`. No silent fallback. |
+| **TE MXFP8 GEMM** | Works behind `NVTE_ROCM_ENABLE_MXFP8=1`. 8192³ `te.pytorch.Linear`: BF16 1337 → MXFP8 **1789 TFLOP/s (1.34×)**. Without the env var TE raises `RuntimeError: MXFP8 support is not enabled.` — loud, not a silent precision fallback. |
+| **`NVTE_BACKWARD_OVERRIDE`** | Already present in ROCm TE (`transformer_engine/common/recipe/__init__.py:289`). No port needed. `LayerNormMLP` still rejects it, same as upstream. |
+| **Export → rollout contract** | Miles-exported operands fed straight into the gfx95 kernel: **0.141 %** rel-MAE vs an exact dequantized matmul, **3.666 %** from operand quantization alone. No layout adapter required. |
+
+Two consequences worth stating explicitly, because earlier scoping assumed otherwise:
+
+* **No allowlist patch is needed.** `mxfp8` is already in `QUANTIZATION_CHOICES`
+  (`srt/server_args.py:160`); there is no `rocm_supported_quantization` in this branch.
+  Gating happens through `Fp8Config.get_min_capability()`.
+* **No new MoE kernel is needed.** AITER's own 1×32/E8M0 MoE path is w4a8 — the CK Tile
+  MoE 2-stage codegen hardcodes `b_type = "fp4"` — but SGLang does not route gfx950 MXFP8
+  MoE through AITER, so it is not on the critical path.
+
+## 2. Work items
+
+### W1 — reconcile the TransformerEngine pin *(blocking, do first)*
+
+`docker/Dockerfile.rocm:40-41` pins `ROCm/TransformerEngine@v2.8_rocm`; the validated
+environment runs **2.17.0+4d950f4b**. MXFP8 availability, `NVTE_ROCM_ENABLE_MXFP8`
+semantics, and `NVTE_BACKWARD_OVERRIDE` are all version-dependent, so none of §1
+reproduces under the pinned branch without checking. Pin to what is actually validated,
+or validate the pin.
+
+### W2 — set `NVTE_ROCM_ENABLE_MXFP8`
+
+Zero occurrences in the repository today. Without it, any `--fp8-recipe mxfp8` run on
+ROCm dies at the first GEMM. Set it where the recipe is selected — either
+`miles/ray/train/actor_factory.py:31`, alongside the existing
+`NVTE_FP8_BLOCK_SCALING_FP32_SCALES` default, or the AMD script's `misc_env_vars` block
+the way `scripts/amd/run_qwen3_30b_a3b.py:156-162` already handles blockwise FP8.
+
+### W3 — widen two Blackwell-only architecture gates
+
+* `scripts/run_qwen3_30b_a3b.py:55-56` asserts `hardware in ("B200","B300","GB200","GB300")`
+  for any MXFP8 flag.
+* `miles/utils/environ.py:17-28` picks the FP8 scale format from
+  `torch.cuda.get_device_capability()`, returning `"0"` only when `major >= 10`. gfx950
+  reports `(9, 5)` and silently takes the pre-Blackwell branch.
+  `scripts/amd/run_qwen3_30b_a3b.py:157` already hardcodes `"0"` to work around this —
+  evidence the gate is wrong for CDNA4, not merely untested. Add a gfx95 arm rather than
+  accumulating per-script overrides.
+
+### W4 — MXFP8 in the AMD reference script
+
+`scripts/amd/run_qwen3_30b_a3b.py` exposes only `rollout_fp8` / `train_fp8` (blockwise).
+Add `rollout_mxfp8` / `train_mxfp8` with `--fp8-format e4m3 --fp8-recipe mxfp8`, the
+checkpoint conversion step (`tools/convert_hf_to_mxfp8.py`), and the same two mutual-
+exclusion rules the B200 script enforces. **Do not copy the B200 SGLang arguments** — see
+W5. Also note the recipe wants `--weight-decay 0` on low-precision weights; the script
+currently sets `0.1` (line 127).
+
+### W5 — AMD-correct SGLang backend selection
+
+Two traps, both of which silently produce a working-but-wrong configuration:
+
+* **Leave `--sglang-fp8-gemm-backend` unset.** `dispatch_w8a8_mxfp8_linear()`
+  (`srt/layers/quantization/fp8_utils.py:443-457`) tests explicit backends *first* and
+  reaches the `_is_hip and _is_gfx95_supported` branch only on fall-through. Passing
+  `triton` — what `scripts/run_qwen3_30b_a3b.py:337` does for B200 — selects the generic
+  `triton_mxfp8_blockscaled_linear` and never reaches the gfx95 `dot_scaled` kernel.
+* **Do not carry over `--sglang-moe-runner-backend cutlass`.**
+  `MXFP8_MOE_RUNNER_BACKEND_CHOICES` is `['cutlass', 'deep_gemm', 'flashinfer_trtllm',
+  'flashinfer_trtllm_routed']` — all NVIDIA. The gfx95 MoE path is reached through the
+  Triton runner. Confirm which backend `MoeRunnerBackend.AUTO` resolves to for MXFP8 on
+  gfx950 and pin explicitly if it is not the Triton runner.
+
+The EP restriction inherited from the NVIDIA recipe may not apply here either: it exists
+because cutlass MoE asserts `ep_size == 1` (`srt/server_args.py:5745-5750`), and the AMD
+path does not go through cutlass. Worth measuring — it changes the parallelism plan.
+
+### W6 — CI coverage
+
+`tests/fast-gpu/test_mxfp8_quantizer.py` passes on ROCm today but is `disabled=` and
+registered `register_cuda_ci(suite="stage-b-2-gpu-h200")`. Re-enable it and add
+`register_rocm_ci` on an MI350 suite. This is the R8 quantizer contract; it should not be
+invisible to ROCm CI while MXFP8 is being brought up.
+
+### W7 — weight-sync round trip on AMD
+
+The re-quantize-per-sync path (`megatron_to_hf/processors/quantizer_mxfp8.py` via
+`update_weight/hf_weight_iterator_*`) is shared with the NVIDIA path and its quantizer is
+byte-verified on ROCm, but the full sync has not been run on AMD. Verify per-tensor byte
+identity across the weight-update boundary — E4M3 payloads *and* E8M0 scale tensors — at
+step 0 and after N syncs. `--check-weight-update-equal` (`miles/utils/arguments.py:2758`)
+and SGLang's `ModelRunner.check_weights` already exist; this is mostly wiring.
+
+Add the export assertion while here — shape `(N, K/32)`, dtype `uint8`, no tile-blocked
+reordering — so the property measured in §1 cannot silently regress.
+
+### W8 — documentation
+
+`docs/advanced/fp8-low-precision.md` marks AMD ✗ for both blockwise FP8 and MXFP8, and
+describes master weights as BF16 when they are FP32. Correct alongside the enablement.
+
+## 3. Phases
+
+**Phase 0 — enablement (days).** W1 → W2, W3, W4, W5, W6, W8.
+*Exit:* `--rollout-mxfp8 --train-mxfp8` parses and launches on MI355X; quantizer test
+green in ROCm CI.
+
+Note that the exit criteria an earlier revision assigned to this phase — scaled-MFMA
+confirmed in the disassembly, byte-equality across `random / boundary / zeros / maxes` —
+are already met (§1). They need locking into CI, not establishing.
+
+**Phase 1 — rollout validation.** Serve Qwen3-30B-A3B MXFP8 on MI355X. Confirm the gfx95
+grouped-GEMM MoE kernel is the one actually running rather than a dequantizing runner,
+then measure quality against a BF16 reference and throughput against both BF16 and
+blockwise FP8. Sweep the model's real shapes against the `K % 128` dequantize fallback
+(`mxfp8_amd_gfx95.py:325`).
+*Exit:* MXFP8 serving matches BF16 within expected quantization error, gfx95 MoE path
+confirmed live, throughput characterized.
+
+**Phase 2 — the RL contract (parallel with Phase 1).** W7.
+*Exit:* byte-identical weights across the sync boundary, asserted in CI.
+
+**Phase 3 — training side.** `--fp8-recipe mxfp8` end to end under Megatron on ROCm,
+starting with `NVTE_BACKWARD_OVERRIDE=high_precision` — BF16 backward on original
+operands, which tracks the BF16 reward curve in the reference ablation, skips the
+columnwise copy, and saves memory. Wire the R6/R7 precision-control flags; they come from
+the shared `radixark/Megatron-LM@miles-main` branch the ROCm image already builds, so
+expect a gate audit rather than a port.
+*Exit:* Qwen3-30B-A3B GRPO on 8×MI355X, MXFP8 rollout + forward + BF16 HP backward,
+reward tracking BF16, mismatch bounded and non-increasing over 100+ steps.
+
+**Phase 4 — memory.** `--fp8-param-gather` parity and dropping Megatron's extra BF16
+weight copy. Until then MXFP8 is a throughput win, not a capacity win.
+
+## 4. Open questions
+
+1. **MoE-level accuracy and throughput of the gfx95 kernel on a real model.** The one
+   genuinely open item, and the first measurement to take after Phase 0. The kernel is
+   numerically sound at the linear level and provably uses scaled MFMA, but MoE-level
+   error accumulation, routing interaction, and achieved TFLOPs on production shapes are
+   unmeasured.
+2. **Shape and layout coverage.** No published matrix for ROCm TE's MXFP8. The 8192³ TN
+   case works; sweep shapes, TN/NT/NN, K-alignment, and grouped-GEMM reachability under
+   `NVTE_ROCM_ENABLE_MXFP8=1` and record where it falls back. Needed for Phase 3 sizing.
+3. **EP with the gfx95 MoE runner** — see W5.
+4. **Cross-vendor bit-equivalence** of CDNA4 scaled MFMA vs tcgen05 block-scale
+   application. Both are exponent adds on a 32-element block at bias 127 and should
+   agree; the quantizer half is settled on both sides, so what remains is feeding
+   identical bytes and scales to both vendors against an fp32 dequant reference. Not
+   blocking — it is what would let the portability claim be stated without hedging.
+5. **Deterministic / batch-invariant kernels.** A zero-mismatch ("True On-Policy") MXFP8
+   recipe on AMD additionally needs batch-invariant AITER MLA and MoE kernels. The
+   quantizer contract is necessary but not sufficient.
+
+## 5. Reproductions
+
+**Byte-equality (R8).** `python -m pytest tests/fast-gpu/test_mxfp8_quantizer.py -x -q`
+→ 108 passed in 1.01 s.
+
+**E8M0 ROUND_UP (R2).** Quantize with `miles.utils.mxfp8.mxfp8_quantize`; compare scale
+bytes against `e = exponent(amax/448) + (mantissa != 0)`. Max byte difference 0 for
+`random / zeros / maxes / 6e-8`.
+
+**Triton lowering.** Compile a `tl.dot_scaled(a, sa, "e4m3", b, sb, "e4m3")` kernel and
+inspect `handle.asm["amdgcn"]`; the only MFMA emitted is
+`v_mfma_scale_f32_32x32x64_f8f6f4`.
+
+**TE MXFP8 GEMM.** `te.pytorch.Linear(8192, 8192)` on an 8192-row BF16 input under
+`MXFP8BlockScaling(fp8_format=Format.E4M3)`: BF16 0.822 ms / 1337 TFLOP/s, MXFP8
+0.615 ms / 1789 TFLOP/s.
+
+**Export → rollout.** `mxfp8_quantize(w)` → `(2048,4096)` `float8_e4m3fn` +
+`(2048,128)` `uint8`, passed to
+`sglang.kernels.ops.quantization.mxfp8_amd_gfx95.dot_scaled_mxfp8_blockscaled_linear`;
+error split in §1.

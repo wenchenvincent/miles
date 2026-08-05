@@ -39,6 +39,48 @@ Two consequences worth stating explicitly, because earlier scoping assumed other
   MoE 2-stage codegen hardcodes `b_type = "fp4"` — but SGLang does not route gfx950 MXFP8
   MoE through AITER, so it is not on the critical path.
 
+## 1a. Implementation status
+
+Phase 0 is implemented. What changed against the plan as first written:
+
+| Item | Status |
+|---|---|
+| W1 TE pin | Done, and worse than assumed — see below. **The image has not been rebuilt or tested.** |
+| W2 env var | Done: `default_rocm_enable_mxfp8` in `miles/utils/environ.py`, wired in `miles/ray/train/actor_factory.py`. Verified on gfx950. |
+| W3 arch gates | **Dropped — not an MXFP8 item.** See below. |
+| W4 / W5 AMD script | Done: `--rollout-mxfp8` / `--train-mxfp8` with guards, conversion, recipe flags, and the backend traps documented in place. |
+| W6 CI | Done: `register_rocm_ci(suite="stage-c-2-gpu-mi350")`, enabled; 108/108 pass, ~16 s wall. |
+| W8 docs | Done in a prior commit. |
+
+**W1 was understated.** `v2.8_rocm` is a *tag*, not a branch, and it contains no
+`NVTE_ROCM_ENABLE_MXFP8` at all — the flag first appears in `v2.10_rocm`. An image built
+from the previous default therefore cannot run the MXFP8 recipe under any configuration,
+which makes this a hard prerequisite rather than a version-hygiene item. The pin is now
+the exact commit these measurements were taken on, via a new `TRANSFORMER_ENGINE_COMMIT`
+build-arg, with a build-time warning if a TE without the flag is checked out.
+
+**W3 was wrong.** It proposed giving `default_fp8_block_scaling_fp32_scales` a gfx95 arm
+returning `"0"`. That knob belongs to the *block-wise* recipe, not MXFP8, and the two
+in-tree AMD recipes disagree about the right value on the same hardware:
+`scripts/amd/run_qwen3_30b_a3b.py` pins `"0"`, while `scripts/amd/run_deepseek_v4.py:483`
+pins `"1"` with the comment "gfx950 uses blockwise FP8 with fp32 scales". Changing a
+shared default on that basis would alter existing block-wise FP8 runs to no MXFP8 benefit.
+The other half of W3 — the Blackwell assert at `scripts/run_qwen3_30b_a3b.py:55` — is
+unreachable from AMD, since that script's `hardware` Literal is NVIDIA-only. Resolving
+which scale format gfx950 block-wise FP8 actually wants is worth doing, but it is separate
+work.
+
+**R10's zero weight decay was left alone.** The Blackwell reference script also trains
+MXFP8 with `--weight-decay 0.1`, so applying the recipe's "0 on low-precision weights"
+rule to the AMD script alone would create a divergence between the two references. It
+remains open for both.
+
+**Unrelated bug found while testing.** `NUM_GPUS_OF_HARDWARE`
+(`miles/utils/external_utils/command_utils.py:304`) has no entry for MI350X / MI355X — nor
+for B200 / B300 — so `scripts/amd/run_qwen3_30b_a3b.py` raises `KeyError` unless
+`--num-gpus-per-node` is passed explicitly. Pre-existing and not MXFP8-specific, so left
+untouched.
+
 ## 2. Work items
 
 ### W1 — reconcile the TransformerEngine pin *(blocking, do first)*

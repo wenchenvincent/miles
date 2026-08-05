@@ -28,6 +28,24 @@ def default_fp8_block_scaling_fp32_scales() -> str:
     return "0" if major >= 10 else "1"
 
 
+def default_rocm_enable_mxfp8(fp8_recipe: str | None) -> str | None:
+    """Default for NVTE_ROCM_ENABLE_MXFP8, or None when the flag should stay unset.
+
+    ROCm TransformerEngine keeps MXFP8 behind this flag and raises
+    "MXFP8 support is not enabled." at the first GEMM without it. Only CDNA4
+    (gfx950) has the scaled-MFMA instructions the recipe needs, so the flag is
+    set only there, and only when the MXFP8 recipe is actually selected.
+    """
+    import torch
+
+    if fp8_recipe != "mxfp8":
+        return None
+    if not torch.version.hip or not torch.cuda.is_available():
+        return None
+    gfx_arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+    return "1" if gfx_arch == "gfx950" else None
+
+
 _printed_experimental_ft_trainer = False
 
 

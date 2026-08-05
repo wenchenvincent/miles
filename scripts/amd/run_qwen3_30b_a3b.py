@@ -20,7 +20,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
     model_dir: str = "/root/models"
     megatron_path: str = "/root/Megatron-LM"
     rollout_fp8: bool = False
+    rollout_mxfp8: bool = False
     train_fp8: bool = False
+    train_mxfp8: bool = False
     enable_megatron_bridge: bool = False
     enable_mis: bool = False
     # TODO improve, should be able to override more easily
@@ -28,6 +30,14 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
     def __post_init__(self):
         self.num_gpus_per_node = self.num_gpus_per_node or U.NUM_GPUS_OF_HARDWARE[self.hardware]
+
+        assert sum((self.rollout_fp8, self.rollout_mxfp8)) <= 1, "only one rollout precision mode can be enabled"
+        assert sum((self.train_fp8, self.train_mxfp8)) <= 1, "only one train precision mode can be enabled"
+        # The trainer's forward must match what sglang serves, and the MXFP8 checkpoint
+        # is what puts sglang on the MXFP8 path in the first place.
+        assert not (self.train_mxfp8 and not self.rollout_mxfp8), "--train-mxfp8 requires --rollout-mxfp8"
+        # MI350X and MI355X are both gfx950, the only CDNA generation with scaled MFMA,
+        # so the hardware Literal above is already the MXFP8 arch gate.
 
 
 def prepare(args: ScriptArgs):
@@ -38,6 +48,13 @@ def prepare(args: ScriptArgs):
 
     if args.rollout_fp8:
         U.exec_command(f"hf download Qwen/{args.model_name}-FP8 --local-dir {args.model_dir}/{args.model_name}-FP8")
+
+    if args.rollout_mxfp8:
+        # No HF-shipped MXFP8 checkpoint for Qwen3 today; convert from BF16.
+        U.exec_command(
+            f"python tools/convert_hf_to_mxfp8.py --model-dir {args.model_dir}/{args.model_name} "
+            f"--save-dir {args.model_dir}/{args.model_name}-MXFP8 "
+        )
 
     if not args.enable_megatron_bridge:
         U.convert_checkpoint(
@@ -62,6 +79,8 @@ def execute(args: ScriptArgs):
 
     if args.rollout_fp8:
         hf_checkpoint = f"{args.model_dir}/{args.model_name}-FP8"
+    elif args.rollout_mxfp8:
+        hf_checkpoint = f"{args.model_dir}/{args.model_name}-MXFP8"
     else:
         hf_checkpoint = f"{args.model_dir}/{args.model_name}"
     ckpt_args = (
@@ -145,21 +164,27 @@ def execute(args: ScriptArgs):
     )
     misc_env_vars = {}
 
-    if args.train_fp8:
+    if args.train_fp8 or args.train_mxfp8:
         misc_args += (
             "--transformer-impl transformer_engine "
             "--bf16 "
             "--fp8-format e4m3 "
-            "--fp8-recipe blockwise "
+            f"--fp8-recipe {'mxfp8' if args.train_mxfp8 else 'blockwise'} "
+            # ROCm TE MoE FP8 lacks fused wgrad accumulation; disable the fusion.
             "--no-gradient-accumulation-fusion "
         )
         misc_env_vars |= {
-            "NVTE_FP8_BLOCK_SCALING_FP32_SCALES": "0",
             "GPU_MAX_HW_QUEUES": "1",
             # keep Ray from blanking HIP/CUDA visibility for the job entrypoint
             "RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES": "1",
             "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
         }
+        if args.train_fp8:
+            # Blockwise-only knob; the MXFP8 recipe carries its own UE8M0 scales.
+            misc_env_vars |= {"NVTE_FP8_BLOCK_SCALING_FP32_SCALES": "0"}
+        # NVTE_ROCM_ENABLE_MXFP8 is not set here on purpose: the train actors get it
+        # from miles/ray/train/actor_factory.py whenever the mxfp8 recipe is selected
+        # on gfx950. ROCm TE raises "MXFP8 support is not enabled." without it.
 
     if args.enable_megatron_bridge:
         misc_args += "--megatron-to-hf-mode bridge "
@@ -175,6 +200,14 @@ def execute(args: ScriptArgs):
                 "--expert-tensor-parallel-size 1 "
                 "--max-tokens-per-gpu 16384 "
             )
+            # Under --rollout-mxfp8, do not copy the Blackwell recipe's sglang backends.
+            # gfx950 has its own MXFP8 kernels (dense linear and routed MoE, both
+            # tl.dot_scaled), and both sit on fall-through branches:
+            #   * --sglang-fp8-gemm-backend triton would select the generic MXFP8 linear
+            #     instead of the gfx95 one (see dispatch_w8a8_mxfp8_linear in sglang);
+            #   * --sglang-moe-runner-backend cutlass is NVIDIA-only; the gfx95 MoE
+            #     kernel is reached through the triton runner.
+            # Leaving both unset keeps AUTO, which resolves to the gfx95 kernels.
             sglang_args = (
                 "--rollout-num-gpus-per-engine 2 "
                 "--sglang-mem-fraction-static 0.7 "

@@ -1,10 +1,19 @@
-from tests.ci.ci_register import register_cuda_ci
+from tests.ci.ci_register import register_cuda_ci, register_rocm_ci
 
 register_cuda_ci(
     est_time=60,
     suite="stage-b-2-gpu-h200",
     labels=[],
     disabled="FIXME: re-enable after the MXFP8 H200 reference path is settled.",
+)
+
+# gfx950 (MI350X / MI355X) has the scaled-MFMA instructions MXFP8 needs, and ROCm TE's
+# quantizer agrees with the reference byte for byte, so this guards the training-side half
+# of the rollout/training quantizer contract on AMD. ~16 s wall, dominated by imports.
+register_rocm_ci(
+    est_time=60,
+    suite="stage-c-2-gpu-mi350",
+    labels=[],
 )
 
 

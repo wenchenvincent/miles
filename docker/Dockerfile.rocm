@@ -38,7 +38,13 @@ ARG RCCL_TESTS_COMMIT=746c7b3c9e78b094389e19499919fdd43a0b6a90
 ARG RCCL_TESTS_PATH=projects/rccl-tests
 
 ARG TRANSFORMER_ENGINE_REPO=https://github.com/ROCm/TransformerEngine.git
-ARG TRANSFORMER_ENGINE_BRANCH=v2.8_rocm
+# MXFP8 on gfx950 lives behind NVTE_ROCM_ENABLE_MXFP8, which does not exist before
+# v2.10_rocm -- the previous pin (v2.8_rocm) cannot run the MXFP8 recipe at all. This
+# commit is the one the gfx950 MXFP8 measurements in
+# docs/developer/mxfp8-rocm-enablement.md were taken on (reports TE 2.17.0). The nearest
+# released tag carrying MXFP8 is v2.12_rocm, if a tag is preferred over a dev commit.
+ARG TRANSFORMER_ENGINE_BRANCH=dev
+ARG TRANSFORMER_ENGINE_COMMIT=4d950f4bdfe5a6841960fe696345cb9ab968e123
 
 # ======================================== Setup ================================================
 WORKDIR /root/
@@ -97,7 +103,13 @@ RUN pip uninstall -y transformer-engine transformer_engine transformer_engine_to
     else \
       rm -rf /root/TransformerEngine && \
       git clone --recursive --branch ${TRANSFORMER_ENGINE_BRANCH} ${TRANSFORMER_ENGINE_REPO} /root/TransformerEngine && \
-      cd /root/TransformerEngine && NVTE_FUSED_ATTN=0 pip install . --no-build-isolation -v; \
+      cd /root/TransformerEngine && \
+      if [ -n "${TRANSFORMER_ENGINE_COMMIT}" ]; then \
+        git checkout -f ${TRANSFORMER_ENGINE_COMMIT} && git submodule update --init --recursive; \
+      fi && \
+      grep -q NVTE_ROCM_ENABLE_MXFP8 transformer_engine/pytorch/quantization.py \
+        || echo "[te] WARNING: this TransformerEngine has no NVTE_ROCM_ENABLE_MXFP8; --fp8-recipe mxfp8 will not run (needs >= v2.10_rocm)" && \
+      NVTE_FUSED_ATTN=0 pip install . --no-build-isolation -v; \
     fi
 RUN pip install /tmp/wheels/flash_attn-*.whl
 

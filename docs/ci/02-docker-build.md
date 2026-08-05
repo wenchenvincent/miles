@@ -36,6 +36,12 @@ The Dockerfile is the build recipe: it provides the cu13 defaults and emits one 
 
 `docker/Dockerfile.rocm` is the ROCm counterpart (build-args `GPU_ARCH` + a ROCm `SGLANG_IMAGE_TAG`; the 7.2 variants also set `APPLY_ROCR_VMMFIX=1`, which downloads the ROCr VMM-pause fix `.so` from the `WHEELS_TAG_ROCM` release and installs it — ROCm 7.0 has no such regression and leaves it off).
 
+TransformerEngine is built from source unless `TE_USE_WHEEL=1`, pinned by
+`TRANSFORMER_ENGINE_BRANCH` plus an optional exact `TRANSFORMER_ENGINE_COMMIT`. Keep the
+pin at or above `v2.10_rocm`: earlier refs have no `NVTE_ROCM_ENABLE_MXFP8`, so the
+gfx950 MXFP8 recipe cannot run (the build warns but does not fail, since block-wise FP8
+and BF16 are unaffected). See [MXFP8 on ROCm](/developer/mxfp8-rocm-enablement).
+
 ## Build script
 
 `docker/build.py` builds and pushes the images. Select a build with `--variant` and a tag mode with `--image-tag {dev,latest,custom}`. A single `VARIANTS` table is the source of truth for each variant's image, target platforms, Dockerfile, and build-args.

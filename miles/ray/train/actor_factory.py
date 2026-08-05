@@ -5,7 +5,7 @@ from ray.util.placement_group import PlacementGroup
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from miles.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
-from miles.utils.environ import default_fp8_block_scaling_fp32_scales
+from miles.utils.environ import default_fp8_block_scaling_fp32_scales, default_rocm_enable_mxfp8
 from miles.utils.ft_utils.heartbeat_utils import HeartbeatStatus
 
 
@@ -34,8 +34,12 @@ def allocate_gpus_for_actor(
         # DeepEP/NVSHMEM's internal NCCL conflicts with our NCCL and hangs under CUDA graphs.
         "NVSHMEM_DISABLE_NCCL": os.environ.get("NVSHMEM_DISABLE_NCCL", "1"),
         **{name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST},
-        **args.train_env_vars,
     }
+    # ROCm TE gates MXFP8 behind an opt-in flag; set it only on the arch that has the
+    # instructions, and only when the MXFP8 recipe is selected.
+    if (rocm_mxfp8 := default_rocm_enable_mxfp8(getattr(args, "fp8_recipe", None))) is not None:
+        env_vars["NVTE_ROCM_ENABLE_MXFP8"] = os.environ.get("NVTE_ROCM_ENABLE_MXFP8", rocm_mxfp8)
+    env_vars.update(args.train_env_vars)
 
     if source_patcher_config := args.dumper_source_patcher_config_train:
         env_vars["DUMPER_SOURCE_PATCHER_CONFIG"] = source_patcher_config

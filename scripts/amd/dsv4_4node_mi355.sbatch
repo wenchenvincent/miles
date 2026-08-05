@@ -16,7 +16,14 @@ IFACE=                              # e.g. ens50f0 — leave empty to let RCCL a
 # Pin the run id: --load and --save are both {save-dir}/{run-id}/checkpoints, so a
 # fresh id on requeue silently restarts from step 0 instead of resuming.
 RUN_ID=${RUN_ID:-dsv4-bf16-4node}
-MODE=${MODE:-debug_minimal}         # debug_minimal for the first smoke run, then normal
+
+# MODE only changes what a step does (debug_minimal drops over-sampling and the
+# dynamic-sampling filter); it does not shorten the run. NUM_ROLLOUT is what bounds
+# it -- the script's built-in is 3000 steps, so leave this set for a smoke test and
+# unset it (NUM_ROLLOUT= ) for the real run. --extra-args is appended last, so it
+# wins over the value the script already passed.
+MODE=${MODE:-debug_minimal}
+NUM_ROLLOUT=${NUM_ROLLOUT:-2}
 # ------------------------------------------------------------------------------
 
 set -euo pipefail
@@ -91,7 +98,8 @@ launch "$HEAD" "
       --model-dir $SHARED/models \
       --data-dir $SHARED/datasets \
       --save-dir $SHARED/runs \
-      --mode $MODE
+      --mode $MODE \
+      ${NUM_ROLLOUT:+--extra-args \"--num-rollout $NUM_ROLLOUT\"}
 " &
 HEAD_PID=$!
 

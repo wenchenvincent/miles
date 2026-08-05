@@ -21,7 +21,7 @@ up a new model architecture.
 |---|---|---|---|---|
 | **BF16** | — | All NVIDIA + AMD MI300X / MI325 / MI350 / MI355X | All | Baseline |
 | **FP8 block-wise** (DeepSeek-style) | 128×128, FP32 scales | Hopper (H100 / H200), Blackwell (B200+), AMD CDNA3 + CDNA4 (MI300X / MI325 / MI350X / MI355X) | Qwen3-4B, Qwen3-30B-A3B, DeepSeek-V3 / R1, DeepSeek-V4 (AMD CDNA4) | Generally available |
-| **MXFP8** | 1×32, UE8M0 scales | Blackwell (B200, B300, GB200, GB300). CDNA4 (MI350X / MI355X) has the hardware but is [not yet enabled in Miles](#mxfp8-on-amd) | Qwen3-30B-A3B | Beta |
+| **MXFP8** | 1×32, UE8M0 scales | Blackwell (B200, B300, GB200, GB300); CDNA4 (MI350X / MI355X) [wired, unvalidated](#mxfp8-on-amd) | Qwen3-30B-A3B | Beta (NVIDIA) / experimental (AMD) |
 | **NVFP4** (E2M1) | 1×16, two-level (FP8 + FP32) scales, MoE experts only | Blackwell, following the TransformerEngine NVFP4 reference | — | Experimental |
 
 ## Rollout × training compatibility
@@ -33,7 +33,7 @@ forward precision. ✅ = supported; ✗ = not supported.
 |---|---|---|---|---|
 | **BF16**           | ✅ baseline | ✗ | ✗ | ✗ |
 | **FP8 block-wise** | ✅ | ✅ Hopper + Blackwell + AMD | ✗ | ✗ |
-| **MXFP8**          | ✅ | ✗ | ✅ Blackwell | ✗ |
+| **MXFP8**          | ✅ | ✗ | ✅ Blackwell, ⚠️ CDNA4 | ✗ |
 | **NVFP4**          | ✗ | ✗ | ✗ | 🚧 coming soon |
 
 Two rules enforced in the reference script
@@ -146,8 +146,8 @@ into the Blackwell path of the Qwen3-30B-A3B reference script.
 
 **Hardware**: Blackwell — B200, B300, GB200, GB300. The reference script asserts
 the GPU class on enable (`scripts/run_qwen3_30b_a3b.py`). CDNA4 implements the
-same OCP MX format natively, but Miles does not yet drive it — see
-[MXFP8 on AMD](#mxfp8-on-amd).
+same OCP MX format natively and has its own recipe and backends — see
+[MXFP8 on AMD](#mxfp8-on-amd); the flags below are the Blackwell ones.
 
 **Train flags** — same Megatron knobs as FP8, with `mxfp8` recipe:
 
@@ -218,13 +218,14 @@ The full unified NVFP4 recipe is in development.
 | NVIDIA B200 / B300 / GB200 / GB300 | ✅ | ✅ | ✅ | 🚧 in development |
 | NVIDIA A100 | ✅ | ✗ | ✗ | ✗ |
 | AMD MI300X / MI325 (CDNA3) | ✅ | ⚠️ supported, untested | ✗ (no hardware MX matmul) | ✗ |
-| AMD MI350X / MI355X (CDNA4) | ✅ | ✅ | 🚧 [not yet enabled](#mxfp8-on-amd) | ✗ |
+| AMD MI350X / MI355X (CDNA4) | ✅ | ✅ | ⚠️ [wired up, not yet validated](#mxfp8-on-amd) | ✗ |
 
-⚠️ = the hardware and the stack support it, but no Miles recipe exercises it.
-Block-wise FP8 runs on CDNA3; the AMD reference scripts simply target CDNA4, so
-it has never been validated end to end here. Expect to shake out issues rather
-than to find it broken — note that CDNA3 uses the FNUZ FP8 variants where CDNA4
-uses OCP E4M3FN, so scale and checkpoint handling are worth checking first.
+⚠️ = the pieces are in place but no end-to-end run backs it yet. For CDNA3
+block-wise FP8 that means no recipe exercises it at all: it runs on the
+hardware, the AMD reference scripts simply target CDNA4. Note that CDNA3 uses
+the FNUZ FP8 variants where CDNA4 uses OCP E4M3FN, so scale and checkpoint
+handling are worth checking first. For CDNA4 MXFP8 it means the recipe is wired
+and the quantizer contract is verified, but reward parity is not — see below.
 
 ### MXFP8 on AMD
 
@@ -235,12 +236,41 @@ NVIDIA's bit for bit. Miles' own MXFP8 machinery is architecture-neutral and
 already produces correct MXFP8 there: the quantizer, the per-sync
 re-quantization, and the precision-control matchers all run unmodified.
 
-What is missing is the enablement around it — the AMD reference script
-(`scripts/amd/run_qwen3_30b_a3b.py`) exposes only block-wise FP8, the MXFP8
-recipe needs `NVTE_ROCM_ENABLE_MXFP8=1` on the TransformerEngine side, and the
-sglang backend selection differs from the Blackwell recipe (the `triton` FP8
-GEMM backend and the `cutlass` MoE runner above are NVIDIA-specific choices).
-Until that lands, use block-wise FP8 on AMD.
+sglang supplies the other half: native gfx950 MXFP8 kernels for both dense
+linear and routed MoE, each built on Triton's `tl.dot_scaled`, which lowers to
+`v_mfma_scale_f32_*` on this architecture.
+
+The recipe is wired up on the AMD reference script:
+
+```bash
+python scripts/amd/run_qwen3_30b_a3b.py \
+   --hardware MI355X --num-gpus-per-node 8 \
+   --rollout-mxfp8 --train-mxfp8
+```
+
+`--train-mxfp8` requires `--rollout-mxfp8`, and the script converts the BF16
+checkpoint with `tools/convert_hf_to_mxfp8.py` on the way in.
+
+Unlike the Blackwell recipe above, **do not set `--sglang-fp8-gemm-backend` or
+`--sglang-moe-runner-backend`**. Both gfx950 kernels sit on `auto` fall-through
+branches in sglang's dispatch: `triton` selects the generic MXFP8 linear rather
+than the gfx95 one, and the `cutlass` MoE runner is NVIDIA-only. The script
+leaves both unset for this reason.
+
+Two things to know before running it:
+
+* **The image must carry a TransformerEngine of at least `v2.10_rocm`.** MXFP8
+  is gated behind `NVTE_ROCM_ENABLE_MXFP8`, which does not exist in earlier
+  refs; Miles sets that variable for you when the recipe is selected on gfx950.
+  Images built before the pin moved cannot run MXFP8 at all.
+* **This has not been validated end to end.** What is verified is the
+  quantizer contract — Miles' MXFP8 export is byte-exact against the
+  TransformerEngine reference on gfx950, and its output feeds sglang's gfx95
+  kernel with no layout adapter — plus a 1.34× MXFP8-over-BF16 GEMM measurement.
+  Reward-curve parity against BF16, MoE-level accuracy, and the live
+  weight-update round trip are still open. Block-wise FP8 remains the settled
+  choice on AMD; `docs/developer/mxfp8-rocm-enablement.md` in the repo records
+  what is measured and what is not.
 
 CDNA3 (MI300X / MI325) has no hardware MX matmul, so MXFP8 is not planned there;
 sglang converts MXFP8 checkpoints to block-wise FP8 at load on that generation.
@@ -249,8 +279,8 @@ sglang converts MXFP8 checkpoints to block-wise FP8 at load on that generation.
 
 * Dense models below ~30 B.
 * A100 hardware (no FP8 GEMM).
-* MXFP8 or NVFP4 workloads on AMD, where block-wise FP8 is the low-precision
-  option today.
+* Production runs on AMD, where block-wise FP8 is the settled low-precision
+  option — MXFP8 on CDNA4 is wired but unvalidated, and NVFP4 has no path.
 * Bring-up of a new model architecture, where clean BF16 numerics simplify
   debugging.
 

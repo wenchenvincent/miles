@@ -232,18 +232,48 @@ weights, same input, same code path, so this is nondeterminism in the MXFP8
 forward rather than quantization bias. It is the concrete instance of open
 question 5 (batch-invariant kernels).
 
-Practical consequence: **three `--ci-test` guards encode BF16 exactness and no
-MXFP8 run can satisfy any of them.**
+### The CI failure is intermittent, not structural
 
-| Guard | Asserts | MXFP8 measured | Escape hatch |
-|---|---|---|---|
-| `log_utils.py:200-217` | `log_probs ≈ ref_log_probs`, `abs_tol=1e-8` | 2.5e-3 (unpadded), 1.6e-5 (padded) | `--ci-disable-logprobs-checker` |
-| `log_utils.py:218-221` | `log_probs ≈ rollout_log_probs`, `abs_tol=0.03` | 0.11 — but BF16 is 0.10, so config-driven | same |
-| `ci_utils.py:22` `check_kl` | `\|ppo_kl\| < 1e-9`, `\|kl_loss\| < 1e-9` at step 0 | 3.7e-6, 5.1e-3 | `--ci-disable-kl-checker` |
+An earlier revision of this doc claimed MXFP8 could never satisfy the `--ci-test`
+numeric guards. **That was wrong**, and it came from comparing a one-rollout BF16
+control against MXFP8's *second* rollout. Running both for two rollouts on
+identical batches (`total_lengths` 251.25 in each) gives:
 
-Disabling all three makes an MXFP8 CI run vacuous on numerics. A precision-aware
-tolerance — tight for BF16, loosened for low precision — would be the real fix,
-and is a prerequisite for putting an MXFP8 e2e test in ROCm CI. Note the Blackwell MXFP8 e2e test
+| | rollout 0: train vs ref | rollout 1: train vs ref | step 0 | step 1 |
+|---|---|---|---|---|
+| BF16 | identical | identical | `ppo_kl` 0, `kl_loss` 0 | `ppo_kl` 0, `kl_loss` 0 |
+| MXFP8 | **identical** | differ 1.64e-5 | `ppo_kl` 0, `kl_loss` 0 | 3.74e-6, 5.08e-3 |
+
+MXFP8 is bit-reproducible at rollout 0 — it passes `check_kl` there exactly as
+BF16 does — and diverges only at rollout 1, after one optimizer step. BF16 stays
+exact at both. So the guards are satisfiable under MXFP8 *sometimes*, which is
+worse than never: an MXFP8 e2e test with them enabled would be **flaky**, not
+cleanly red.
+
+What `ppo_kl` measures makes the divergence specific. It is
+`old_log_probs - log_probs` (`loss_hub/losses.py:158`) — the log-prob pass versus
+the training forward, same weights, same data, no optimizer step in between at
+step 0. Nonzero means **two forwards of identical weights disagreed**. That is
+not explained by actor-vs-ref weight drift, and it did not happen at rollout 0.
+
+Mechanism, partly inferred: the gradient is zero here (`grad_norm 0.0`, rewards
+all zero), so AdamW's only effect is weight decay — a ~1e-7 relative change that
+rounds away entirely in BF16 (proved: BF16 `kl_loss` is exactly 0 at step 1).
+MXFP8 has a plausible amplifier that BF16 lacks: a single weight crossing an E4M3
+bin boundary, or shifting a 32-element block's amax, changes that whole block's
+scale. Sub-ULP weight motion can therefore produce visible output motion. That
+would explain sensitivity, but not by itself the `ppo_kl` result, which needs the
+two same-weight forwards to differ — most likely batch-packing differences
+between the log-prob pass and the training pass, with MXFP8 GEMMs not being
+batch-invariant. Both threads point back to open question 5.
+
+Escape hatches today: `--ci-disable-logprobs-checker` and
+`--ci-disable-kl-checker`. Using both leaves an MXFP8 CI run with no numeric
+coverage at all, so they are a stopgap. The real fix is precision-aware
+tolerances, and the numbers above are the evidence for choosing them
+(`ppo_kl` ~1e-5, `kl_loss` ~1e-2 headroom) rather than guessing — but the
+reproducibility question should be understood first, since a tolerance that
+hides genuine batch-variance is not a win. Note the Blackwell MXFP8 e2e test
 (`tests/e2e/megatron/test_joyai_llm_flash_mxfp8.py`) passes `ci_test=True`
 without disabling it, but is `disabled="Blackwell CI not supported"` and has
 therefore never run — so there is no precedent either way.

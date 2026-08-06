@@ -39,6 +39,52 @@ Two consequences worth stating explicitly, because earlier scoping assumed other
   MoE 2-stage codegen hardcodes `b_type = "fp4"` — but SGLang does not route gfx950 MXFP8
   MoE through AITER, so it is not on the critical path.
 
+## 1c. Phase 1 result: Qwen3-30B-A3B MXFP8 serves on MI355X (2026-08-06)
+
+With the two fixes below, Qwen3-30B-A3B MXFP8 rollout works end to end on a
+single MI355X: weights load as `quant=mxfp8, fmt=e4m3` (30.13 GB, down from
+56.91 GB BF16) and generations are coherent — "17 * 23 = 391", a correct
+Rayleigh-scattering explanation, sensible code prose. Greedy continuations differ
+from BF16, as quantization implies, but quality is comparable.
+
+**Fix 1 — the sglang MoE wrapper (§1b), upstream of this repo.** Discriminate on
+`gemm1_alpha` the way the reference triton path does, instead of assuming
+SwiGLU-OAI:
+
+```python
+if gemm1_alpha is None:          # plain gated SwiGLU (Qwen3, ...)
+    alpha, beta, limit = 1.0, 0.0, None
+else:                            # SwiGLU-OAI (MiniMax-M3, gpt-oss)
+    if gate_up_interleaved:
+        raise NotImplementedError(...)
+    alpha, beta = float(gemm1_alpha), 1.0
+    limit = None if gemm1_limit is None else float(gemm1_limit)
+```
+
+`gate_up_interleaved` is only meaningful for the OAI variants — the reference
+path consults it solely under `if gemm1_alpha is not None` — so plain-SwiGLU
+models must not be rejected on it. Validated on Qwen3 geometry (4.62 % rel-MAE)
+with the M3 path unchanged (3.79 %), and the two configurations produce different
+tensors. **This lives in sglang, not Miles, and needs upstreaming to
+`sglang-miles`.**
+
+**Fix 2 — `--sglang-moe-runner-backend triton` (answers open item A5).** This is
+the more dangerous of the two. Under the default `auto`, the MoE does *not* reach
+the gfx95 kernel at all: it lands in AITER's blockwise-FP8 path
+(`Fp8MoEMethod`, `QuantType.per_1x128`), which reads the 1×32 UE8M0 scales as
+1×128 and emits **pure garbage — a stream of `!` tokens, with no error, no
+warning, and a clean exit code**. Pinning the triton runner removes every
+`per_1x128` AITER build from the log and produces correct output.
+
+That failure mode is worth dwelling on: it is exactly the silent-precision-fallback
+pattern this plan was written to guard against, it survived a successful model
+load and a successful generation call, and only reading the output caught it.
+
+Not yet measured: reward parity, the weight-sync round trip, and throughput. The
+throughput seen here (119 vs 137 tok/s BF16) is not a real number — four prompts,
+CUDA graphs disabled, first-call Triton compilation, and the only tuned gfx950
+MXFP8 MoE config in sglang is MiniMax-M3's, so Qwen3 runs untuned.
+
 ## 1b. The MoE kernel is MiniMax-M3-specific (measured 2026-08-06)
 
 Attempting the Phase 1 validation run surfaced this before any model was served.
@@ -165,11 +211,12 @@ Two traps, both of which silently produce a working-but-wrong configuration:
   reaches the `_is_hip and _is_gfx95_supported` branch only on fall-through. Passing
   `triton` — what `scripts/run_qwen3_30b_a3b.py:337` does for B200 — selects the generic
   `triton_mxfp8_blockscaled_linear` and never reaches the gfx95 `dot_scaled` kernel.
-* **Do not carry over `--sglang-moe-runner-backend cutlass`.**
+* **Set `--sglang-moe-runner-backend triton`, and never `cutlass`.**
   `MXFP8_MOE_RUNNER_BACKEND_CHOICES` is `['cutlass', 'deep_gemm', 'flashinfer_trtllm',
-  'flashinfer_trtllm_routed']` — all NVIDIA. The gfx95 MoE path is reached through the
-  Triton runner. Confirm which backend `MoeRunnerBackend.AUTO` resolves to for MXFP8 on
-  gfx950 and pin explicitly if it is not the Triton runner.
+  'flashinfer_trtllm_routed']` — all NVIDIA. The gfx95 MoE path is reached only through
+  the Triton runner. **Measured (§1c): `AUTO` does not reach it** — the MoE falls into
+  AITER's blockwise-FP8 path and silently emits garbage tokens, so this must be pinned.
+  Done in `scripts/amd/run_qwen3_30b_a3b.py`.
 
 The EP restriction inherited from the NVIDIA recipe may not apply here either: it exists
 because cutlass MoE asserts `ep_size == 1` (`srt/server_args.py:5745-5750`), and the AMD

@@ -241,17 +241,14 @@ linear and routed MoE, each built on Triton's `tl.dot_scaled`, which lowers to
 `v_mfma_scale_f32_*` on this architecture.
 
 <Warning>
-**MoE models other than MiniMax-M3 do not work yet.** sglang's gfx950 MXFP8 MoE
-kernel is currently specialized to MiniMax-M3: it rejects the interleaved
+**MoE models other than MiniMax-M3 need an sglang-side patch.** sglang's gfx950
+MXFP8 MoE wrapper is specialized to MiniMax-M3: it rejects the interleaved
 gate/up layout every other MoE model uses (`NotImplementedError: native MXFP8
-MoE expects uninterleaved (split) gate/up layout`), and its wrapper hardcodes
-the SwiGLU-OAI `(up + 1)` term. A Qwen3-30B-A3B MXFP8 rollout therefore fails in
-the first MoE layer.
-
-The kernel itself is general — driven with plain-SwiGLU parameters on
-Qwen3-30B-A3B's expert geometry it lands within the expected MXFP8 error band —
-so this is a plumbing gap in the wrapper, not missing kernel work. Until it is
-closed, MXFP8 on AMD is usable for dense layers and M3-shaped MoE only.
+MoE expects uninterleaved (split) gate/up layout`) and hardcodes the SwiGLU-OAI
+`(up + 1)` term, so an unpatched Qwen3-30B-A3B MXFP8 rollout fails in the first
+MoE layer. The kernel underneath is general — it is the wrapper that needs to
+discriminate on `gemm1_alpha`, exactly as the reference triton path does. With
+that fix, Qwen3-30B-A3B MXFP8 serves correctly on MI355X.
 </Warning>
 
 The recipe is wired up on the AMD reference script:
@@ -265,11 +262,17 @@ python scripts/amd/run_qwen3_30b_a3b.py \
 `--train-mxfp8` requires `--rollout-mxfp8`, and the script converts the BF16
 checkpoint with `tools/convert_hf_to_mxfp8.py` on the way in.
 
-Unlike the Blackwell recipe above, **do not set `--sglang-fp8-gemm-backend` or
-`--sglang-moe-runner-backend`**. Both gfx950 kernels sit on `auto` fall-through
-branches in sglang's dispatch: `triton` selects the generic MXFP8 linear rather
-than the gfx95 one, and the `cutlass` MoE runner is NVIDIA-only. The script
-leaves both unset for this reason.
+The Blackwell recipe's sglang backends do not carry over, and the two knobs pull
+in opposite directions:
+
+* **Leave `--sglang-fp8-gemm-backend` unset.** The gfx95 dense kernel sits on the
+  `auto` fall-through branch of `dispatch_w8a8_mxfp8_linear`, so passing `triton`
+  selects the *generic* MXFP8 linear instead of the gfx95 one.
+* **Set `--sglang-moe-runner-backend triton`** (never `cutlass`, which is
+  NVIDIA-only). The gfx95 MoE kernel is reachable only through the triton runner.
+  Under `auto` the MoE instead lands in AITER's blockwise-FP8 path, which reads
+  the 1×32 UE8M0 scales as 1×128 and produces **garbage tokens with no error or
+  warning**. The AMD reference script sets this for you.
 
 Two things to know before running it:
 
@@ -277,14 +280,15 @@ Two things to know before running it:
   is gated behind `NVTE_ROCM_ENABLE_MXFP8`, which does not exist in earlier
   refs; Miles sets that variable for you when the recipe is selected on gfx950.
   Images built before the pin moved cannot run MXFP8 at all.
-* **This has not been validated end to end.** What is verified is the
-  quantizer contract — Miles' MXFP8 export is byte-exact against the
-  TransformerEngine reference on gfx950, and its output feeds sglang's gfx95
-  kernel with no layout adapter — plus a 1.34× MXFP8-over-BF16 GEMM measurement.
-  Reward-curve parity against BF16, MoE-level accuracy, and the live
-  weight-update round trip are still open. Block-wise FP8 remains the settled
-  choice on AMD; `docs/developer/mxfp8-rocm-enablement.md` in the repo records
-  what is measured and what is not.
+* **Rollout is validated; training is not.** Qwen3-30B-A3B MXFP8 serves
+  correctly on MI355X (coherent generations, gfx95 MoE kernel confirmed on the
+  path), the quantizer contract is byte-exact against the TransformerEngine
+  reference, and a dense MXFP8 GEMM measures 1.34× BF16. Still open: reward-curve
+  parity against BF16, the live weight-update round trip, and throughput — the
+  only tuned gfx950 MXFP8 MoE config in sglang is MiniMax-M3's, so Qwen3 runs
+  untuned. Block-wise FP8 remains the settled choice on AMD;
+  `docs/developer/mxfp8-rocm-enablement.md` in the repo records what is measured
+  and what is not.
 
 CDNA3 (MI300X / MI325) has no hardware MX matmul, so MXFP8 is not planned there;
 sglang converts MXFP8 checkpoints to block-wise FP8 at load on that generation.

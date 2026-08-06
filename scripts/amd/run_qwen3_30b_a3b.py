@@ -200,19 +200,24 @@ def execute(args: ScriptArgs):
                 "--expert-tensor-parallel-size 1 "
                 "--max-tokens-per-gpu 16384 "
             )
-            # Under --rollout-mxfp8, do not copy the Blackwell recipe's sglang backends.
+            # Under --rollout-mxfp8, do not copy the Blackwell recipe's sglang backends;
             # gfx950 has its own MXFP8 kernels (dense linear and routed MoE, both
-            # tl.dot_scaled), and both sit on fall-through branches:
-            #   * --sglang-fp8-gemm-backend triton would select the generic MXFP8 linear
-            #     instead of the gfx95 one (see dispatch_w8a8_mxfp8_linear in sglang);
-            #   * --sglang-moe-runner-backend cutlass is NVIDIA-only; the gfx95 MoE
-            #     kernel is reached through the triton runner.
-            # Leaving both unset keeps AUTO, which resolves to the gfx95 kernels.
+            # tl.dot_scaled), and the two knobs behave differently:
+            #   * --sglang-fp8-gemm-backend must stay UNSET. The gfx95 dense kernel sits
+            #     on the AUTO fall-through branch of dispatch_w8a8_mxfp8_linear, so
+            #     passing `triton` selects the generic MXFP8 linear instead.
+            #   * --sglang-moe-runner-backend must be set to `triton`, and must not be
+            #     `cutlass` (NVIDIA-only). The gfx95 MoE kernel is only reachable through
+            #     the triton runner; with AUTO the MoE falls into AITER's blockwise-FP8
+            #     path, which reads the 1x32 UE8M0 scales as 1x128 and emits garbage
+            #     tokens with no error. Measured on MI355X, 2026-08-06.
             sglang_args = (
                 "--rollout-num-gpus-per-engine 2 "
                 "--sglang-mem-fraction-static 0.7 "
                 "--sglang-max-running-requests 512 "
             )
+            if args.rollout_mxfp8:
+                sglang_args += "--sglang-moe-runner-backend triton "
             optimizer_args += (
                 "--optimizer-cpu-offload " "--overlap-cpu-optimizer-d2h-h2d " "--use-precision-aware-optimizer "
             )

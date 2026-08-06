@@ -182,6 +182,14 @@ def execute(args: ScriptArgs):
         if args.train_fp8:
             # Blockwise-only knob; the MXFP8 recipe carries its own UE8M0 scales.
             misc_env_vars |= {"NVTE_FP8_BLOCK_SCALING_FP32_SCALES": "0"}
+        if args.train_mxfp8:
+            # ROCm TE asserts (k % 128) == 0 for MXFP8 GEMMs (rocm_gemm.hip: "GEMM K
+            # dimension must be multiple of 128 for MXFP8 scaling"). The wgrad GEMM
+            # contracts over tokens, so a packed micro-batch whose token count is not a
+            # multiple of 128 aborts the step -- with dynamic batching that is most of
+            # them. Pad the packed data and chunk the log-prob forward to fixed shapes,
+            # matching the Blackwell MXFP8 reference (test_joyai_llm_flash_mxfp8.py).
+            perf_args += "--data-pad-size-multiplier 4096 " "--log-probs-chunk-size 1024 "
         # NVTE_ROCM_ENABLE_MXFP8 is not set here on purpose: the train actors get it
         # from miles/ray/train/actor_factory.py whenever the mxfp8 recipe is selected
         # on gfx950. ROCm TE raises "MXFP8 support is not enabled." without it.

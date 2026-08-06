@@ -85,6 +85,91 @@ throughput seen here (119 vs 137 tok/s BF16) is not a real number — four promp
 CUDA graphs disabled, first-call Triton compilation, and the only tuned gfx950
 MXFP8 MoE config in sglang is MiniMax-M3's, so Qwen3 runs untuned.
 
+## 1e. ROCm TE requires K % 128 == 0 for MXFP8 (measured 2026-08-06)
+
+The training smoke aborts mid-step with:
+
+```
+RuntimeError: rocm_gemm.hip:1974 in function cublas_gemm: Assertion failed:
+(k % required_k_multiple) == 0. GEMM K dimension must be multiple of 128 for
+MXFP8 scaling (got K=928)
+```
+
+K here is a **token count**, not a model dimension — the wgrad GEMM contracts
+over tokens. With `--use-dynamic-batch-size` the packed micro-batch token count
+is essentially arbitrary, so most steps abort. This is a hard assert, not a
+fallback, and it is the training-side twin of the rollout-side
+`K % 128 != 0` dequantize fallback in `mxfp8_amd_gfx95.py:325`.
+
+The AMD script now sets `--data-pad-size-multiplier 4096 --log-probs-chunk-size
+1024` (matching the Blackwell reference) whenever `--train-mxfp8` is on. **That
+is necessary but not sufficient**: with both applied the step still aborts, now
+at K=3104.
+
+**Root cause: a 32-vs-128 alignment mismatch, and it blocks MoE MXFP8 training
+on ROCm.** The failing frame is `grouped_linear.py:1220 backward` →
+`general_grouped_gemm` — the MoE expert grouped-GEMM wgrad, where K is the
+*per-expert* token count. Routing makes that arbitrary, so no global data
+padding can align it; it has to be padded per expert. Megatron does exactly that
+(`moe_router_padding_for_quantization` → `get_fp8_align_size`), but for the
+mxfp8 recipe that function returns **32** (`megatron/core/fp8_utils.py:170`) —
+the OCP block size, which is all NVIDIA TE needs. ROCm TE demands **128**.
+
+Both observed failures fit precisely: K=928 and K=3104 are both ≡ 0 (mod 32) and
+≡ 32 (mod 128).
+
+Two ways out, both upstream of Miles:
+
+* **ROCm TE relaxes `required_k_multiple` from 128 to 32.** Preferable if the
+  128 is a hipBLASLt tile constraint that can be handled internally — MXFP8's
+  block size is 32, so 128 is stricter than the format requires.
+* **Megatron makes the align size backend-aware** (128 for mxfp8 on ROCm) *and*
+  exposes the padding flag. Note `moe_router_padding_for_quantization` is not a
+  CLI argument in `radixark/Megatron-LM@miles-main` — `arguments.py` has no
+  `--moe-router-padding-*` — so it cannot be enabled from a Miles script today.
+  Padding every expert to 128 also costs more than padding to 32.
+
+Until one of those lands, MXFP8 *training* is blocked for MoE models on ROCm.
+Dense-only MXFP8 training is untested but has no reason to hit this, since the
+constraint is specific to the grouped GEMM's per-expert K. MXFP8 **rollout** is
+unaffected and works (§1c).
+
+## 1d. Log-prob fidelity, MXFP8 vs BF16 (measured 2026-08-06)
+
+Same script, same config (`--mode debug_minimal`, 32 prompts, 100-token cap),
+rollout 0, 8×MI355X. The BF16 arm is the control:
+
+| | BF16 | MXFP8 |
+|---|---|---|
+| train forward vs reference forward | **0.0 — bit-identical** | **2.50e-3** |
+| train forward vs sglang rollout | 0.1007 | 0.1119 |
+| mean train log-prob | -0.234596 | -0.244118 (−0.0095, 4.06 %) |
+
+**MXFP8 gives up bitwise reproducibility; BF16 keeps it.** At rollout 0 the actor
+and reference hold identical weights, `_switch_model("ref")` swaps weights into
+the same model object, and both passes run the same recipe over the same data.
+BF16 returns the same float to the last digit. MXFP8 differs by 2.5e-3 — same
+weights, same input, same code path, so this is nondeterminism in the MXFP8
+forward rather than quantization bias. It is the concrete instance of open
+question 5 (batch-invariant kernels).
+
+Practical consequence: `--ci-test` asserts `log_probs == ref_log_probs` at
+`abs_tol=1e-8` (`miles/backends/training_utils/log_utils.py:200-217`), which no
+MXFP8 run can satisfy. MXFP8 runs need `--ci-disable-logprobs-checker`, or that
+tolerance needs a precision-aware branch. Note the Blackwell MXFP8 e2e test
+(`tests/e2e/megatron/test_joyai_llm_flash_mxfp8.py`) passes `ci_test=True`
+without disabling it, but is `disabled="Blackwell CI not supported"` and has
+therefore never run — so there is no precedent either way.
+
+**The train/rollout mismatch is not an MXFP8 artifact.** 0.1119 under MXFP8 looks
+alarming against the 0.03 CI tolerance, but BF16 measures 0.1007 on the identical
+config: the gap is overwhelmingly pre-existing and MXFP8 adds ~11 % relative
+(0.011 absolute). Both exceed the tolerance, so that check is unmeetable in
+`debug_minimal` regardless of precision — almost certainly the 100-token
+truncation, since every response is cut mid-generation (`truncated_ratio: 1.0`)
+and rewards are uniformly zero. Re-measure on a real response-length budget
+before drawing conclusions about the RL contract.
+
 ## 1b. The MoE kernel is MiniMax-M3-specific (measured 2026-08-06)
 
 Attempting the Phase 1 validation run surfaced this before any model was served.
@@ -273,7 +358,11 @@ the gfx95 dense linear kernel, and the weight-sync round trip on a real model.
 **Phase 2 — the RL contract (parallel with Phase 1).** W7.
 *Exit:* byte-identical weights across the sync boundary, asserted in CI.
 
-**Phase 3 — training side.** `--fp8-recipe mxfp8` end to end under Megatron on ROCm,
+**Phase 3 — training side. Blocked for MoE models (§1e).** The MoE expert
+grouped-GEMM wgrad aborts on ROCm TE's `K % 128 == 0` assert, because Megatron
+pads per-expert token counts to 32. Needs either ROCm TE relaxing to 32 or
+Megatron becoming backend-aware; neither is a Miles change. What follows applies
+once that is unblocked: `--fp8-recipe mxfp8` end to end under Megatron on ROCm,
 starting with `NVTE_BACKWARD_OVERRIDE=high_precision` — BF16 backward on original
 operands, which tracks the BF16 reward curve in the reference ablation, skips the
 columnwise copy, and saves memory. Wire the R6/R7 precision-control flags; they come from

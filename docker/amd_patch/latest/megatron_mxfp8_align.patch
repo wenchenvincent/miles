@@ -1,0 +1,42 @@
+diff --git a/megatron/core/fp8_utils.py b/megatron/core/fp8_utils.py
+index fa6be91df..d05485e6d 100644
+--- a/megatron/core/fp8_utils.py
++++ b/megatron/core/fp8_utils.py
+@@ -168,6 +168,12 @@ def _get_custom_recipe(quantizer_factory_python_path: str) -> Union[Fp8Recipe, F
+ def get_fp8_align_size(fp8_recipe: Fp8Recipe) -> int:
+     """Get the alignment size required for fp8 GEMM."""
+     if fp8_recipe == Fp8Recipe.mxfp8:
++        # MXFP8's block size is 32, which is all cuBLASLt needs. ROCm TE asserts
++        # (k % 128) == 0 for MXFP8 GEMMs on gfx950 (rocm_gemm.cu: required_k_multiple),
++        # and in the MoE grouped GEMM K is the per-expert token count -- so the routing
++        # map has to be padded to 128 there or the wgrad aborts the step.
++        if torch.version.hip is not None:
++            return 128
+         return 32
+     else:
+         return 16
+diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/transformer/transformer_config.py
+index 4992924b5..76ca4495d 100644
+--- a/megatron/core/transformer/transformer_config.py
++++ b/megatron/core/transformer/transformer_config.py
+@@ -1707,6 +1707,20 @@ class TransformerConfig(ModelParallelConfig):
+                     f"but your version is {get_te_version()}."
+                 )
+ 
++        if (
++            torch.version.hip is not None
++            and self.num_moe_experts
++            and self.fp8
++            and str(getattr(self.fp8_recipe, "value", self.fp8_recipe)) == "mxfp8"
++            and self.moe_token_dispatcher_type not in ["allgather", "alltoall_seq"]
++        ):
++            # ROCm TE requires (k % 128) == 0 for MXFP8 GEMMs. In the MoE grouped GEMM K
++            # is the per-expert token count, which routing makes arbitrary, so the routing
++            # map must be padded (to get_fp8_align_size() == 128 on ROCm) or the wgrad
++            # aborts. There is no CLI flag for this in this Megatron branch, so enable it
++            # here rather than silently failing every step.
++            self.moe_router_padding_for_quantization = True
++
+         if self.moe_router_padding_for_fp8:
+             # enable moe_router_padding_for_quantization
+             warnings.warn(

@@ -67,6 +67,7 @@ ENV CMAKE_PREFIX_PATH=/opt/rocm:/opt/rocm/hip:/usr/local:/usr
 # Patches + requirements consumed below.
 # TODO: remove these patches once the changes are merged into the main codebase.
 COPY docker/amd_patch/latest/megatron.patch /tmp/amd_patch/megatron.patch
+COPY docker/amd_patch/latest/megatron_mxfp8_align.patch /tmp/amd_patch/megatron_mxfp8_align.patch
 COPY docker/amd_patch/latest/miles.patch /tmp/amd_patch/miles.patch
 COPY docker/amd_patch/latest/sglang_mxfp8_moe.patch /tmp/amd_patch/sglang_mxfp8_moe.patch
 COPY docker/amd_patch/latest/sglang_attn_bridge /tmp/amd_patch/sglang_attn_bridge
@@ -128,6 +129,7 @@ RUN rm -rf /root/Megatron-LM && \
     git clone --recursive -b ${MEGATRON_BRANCH} https://github.com/${MEGATRON_REPO}.git /root/Megatron-LM && \
     cd /root/Megatron-LM && \
     git apply /tmp/amd_patch/megatron.patch && \
+    git apply /tmp/amd_patch/megatron_mxfp8_align.patch && \
     pip install -e .
 
 RUN cd /sgl-workspace/sglang && \

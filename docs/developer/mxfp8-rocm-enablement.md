@@ -172,8 +172,26 @@ not wired up the swizzled-scale path. That was not resolved here: a
 wrong and produced no signal. Settling it needs a direct hipBLASLt call
 (`hipblaslt-bench` is not in the image) or the ROCm team.
 
-Ways out, in increasing cost — the first is now the most promising, since it
-needs only a pin bump rather than new upstream work:
+**Resolved by padding to 128 (`docker/amd_patch/latest/megatron_mxfp8_align.patch`).**
+Rather than wait for the constraint to relax, satisfy it: Megatron already pads
+per-expert token counts via `moe_router_padding_for_quantization` →
+`pad_routing_map(routing_map, get_fp8_align_size(...))`. Two changes make that
+reach 128 on ROCm:
+
+* `get_fp8_align_size()` returns 128 instead of 32 for the mxfp8 recipe when
+  `torch.version.hip` is set (`megatron/core/fp8_utils.py`).
+* `moe_router_padding_for_quantization` auto-enables for MXFP8 + MoE on ROCm with
+  a compatible dispatcher (`transformer_config.py`), since this Megatron branch
+  exposes no CLI flag for it.
+
+Measured on 8×MI355X: the smoke clears the wgrad, completes a training step
+(`train/step: 1`, `ppo_kl` 3.7e-6, `ess_ratio` 0.997), syncs weights, and runs a
+second rollout — zero `multiple of 128` asserts, zero tracebacks from the GEMM.
+Cost: each expert rounds up to 128 tokens rather than 32, so up to 127 dummy
+tokens per expert per step (a few percent at ~1600 tokens/expert, worse at small
+batch). Prefer the upstream relaxation below once it exists, and drop this patch.
+
+Ways out that remove the padding cost, in increasing effort:
 
 * **Bump ROCm TE to a `dev` commit carrying `try_kittens_grouped_mxfp8_gemm`,
   then set `NVTE_USE_HIPKITTENS_GROUPED_GEMM=1`.** That routes the MoE grouped
@@ -214,10 +232,18 @@ weights, same input, same code path, so this is nondeterminism in the MXFP8
 forward rather than quantization bias. It is the concrete instance of open
 question 5 (batch-invariant kernels).
 
-Practical consequence: `--ci-test` asserts `log_probs == ref_log_probs` at
-`abs_tol=1e-8` (`miles/backends/training_utils/log_utils.py:200-217`), which no
-MXFP8 run can satisfy. MXFP8 runs need `--ci-disable-logprobs-checker`, or that
-tolerance needs a precision-aware branch. Note the Blackwell MXFP8 e2e test
+Practical consequence: **three `--ci-test` guards encode BF16 exactness and no
+MXFP8 run can satisfy any of them.**
+
+| Guard | Asserts | MXFP8 measured | Escape hatch |
+|---|---|---|---|
+| `log_utils.py:200-217` | `log_probs ≈ ref_log_probs`, `abs_tol=1e-8` | 2.5e-3 (unpadded), 1.6e-5 (padded) | `--ci-disable-logprobs-checker` |
+| `log_utils.py:218-221` | `log_probs ≈ rollout_log_probs`, `abs_tol=0.03` | 0.11 — but BF16 is 0.10, so config-driven | same |
+| `ci_utils.py:22` `check_kl` | `\|ppo_kl\| < 1e-9`, `\|kl_loss\| < 1e-9` at step 0 | 3.7e-6, 5.1e-3 | `--ci-disable-kl-checker` |
+
+Disabling all three makes an MXFP8 CI run vacuous on numerics. A precision-aware
+tolerance — tight for BF16, loosened for low precision — would be the real fix,
+and is a prerequisite for putting an MXFP8 e2e test in ROCm CI. Note the Blackwell MXFP8 e2e test
 (`tests/e2e/megatron/test_joyai_llm_flash_mxfp8.py`) passes `ci_test=True`
 without disabling it, but is `disabled="Blackwell CI not supported"` and has
 therefore never run — so there is no precedent either way.

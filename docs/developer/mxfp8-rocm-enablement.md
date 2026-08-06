@@ -24,7 +24,7 @@ sglang-miles 0.5.15.dev1133+g3003d70f6, Miles @ 93e71d6a6. Reproductions in §5.
 | **R2 rounding rule** | E8M0 ROUND\_UP verified byte-exact against an independent OCP reference (random / zeros / bf16-max / subnormal). |
 | **Byte-equality harness** (`tests/fast-gpu/test_mxfp8_quantizer.py`) | **108/108 pass on ROCm**, `rtol=atol=0`, in 1.0 s. Currently `disabled=` and registered CUDA-only. |
 | **SGLang dense linear** | Native gfx95 kernel: `sglang/kernels/ops/quantization/mxfp8_amd_gfx95.py`, `tl.dot_scaled` on FP8 + E8M0 with no load-time weight reformat. |
-| **SGLang routed MoE** | Native gfx95 kernel: `sglang/kernels/ops/moe/mxfp8_moe_amd_gfx95.py`, single grouped `tl.dot_scaled`; activations quantized once rather than `top_k` times. Wired at `srt/layers/moe/moe_runner/triton.py:86,183`; capability gate at `srt/layers/quantization/fp8.py:287`. |
+| **SGLang routed MoE** | Native gfx95 kernel: `sglang/kernels/ops/moe/mxfp8_moe_amd_gfx95.py`, single grouped `tl.dot_scaled`; activations quantized once rather than `top_k` times. Wired at `srt/layers/moe/moe_runner/triton.py:86,183`; capability gate at `srt/layers/quantization/fp8.py:287`. **Specialized to MiniMax-M3 — see §1b.** |
 | **Triton lowering** | `tl.dot_scaled(e4m3, e8m0)` emits `v_mfma_scale_f32_32x32x64_f8f6f4`. No silent fallback. |
 | **TE MXFP8 GEMM** | Works behind `NVTE_ROCM_ENABLE_MXFP8=1`. 8192³ `te.pytorch.Linear`: BF16 1337 → MXFP8 **1789 TFLOP/s (1.34×)**. Without the env var TE raises `RuntimeError: MXFP8 support is not enabled.` — loud, not a silent precision fallback. |
 | **`NVTE_BACKWARD_OVERRIDE`** | Already present in ROCm TE (`transformer_engine/common/recipe/__init__.py:289`). No port needed. `LayerNormMLP` still rejects it, same as upstream. |
@@ -38,6 +38,43 @@ Two consequences worth stating explicitly, because earlier scoping assumed other
 * **No new MoE kernel is needed.** AITER's own 1×32/E8M0 MoE path is w4a8 — the CK Tile
   MoE 2-stage codegen hardcodes `b_type = "fp4"` — but SGLang does not route gfx950 MXFP8
   MoE through AITER, so it is not on the critical path.
+
+## 1b. The MoE kernel is MiniMax-M3-specific (measured 2026-08-06)
+
+Attempting the Phase 1 validation run surfaced this before any model was served.
+Driving `fused_experts_mxfp8` with Qwen3-30B-A3B's real expert geometry
+(H=2048, I=768, E=128, top-8) on MI355X:
+
+| Call | Result |
+|---|---|
+| Exactly what Qwen3-MoE passes (`gate_up_interleaved` defaults to `True`) | `NotImplementedError: native MXFP8 MoE expects uninterleaved (split) gate/up layout` |
+| Forced split layout, `gemm1_alpha=1.0` | Runs, but **660 %** rel-MAE vs a plain-SwiGLU BF16 reference |
+| Underlying `fused_moe_mxfp8_native`, `alpha=1.0, beta=0.0` | **4.62 %** rel-MAE — the expected MXFP8 band for a two-GEMM MoE |
+
+The kernel's activation is `gate * sigmoid(alpha*gate) * (up + beta)`
+(`jit_kernel/minimax_m3/swiglu.py`), which reduces to plain SwiGLU at
+`alpha=1, beta=0`. `fused_experts_mxfp8` hardcodes `beta = 1.0` — the SwiGLU-OAI
+`(up + 1)` term — and rejects the interleaved gate/up layout that every MoE model
+except MiniMax-M3 uses (`gate_up_interleaved` defaults `True` in
+`moe_runner/base.py:62`; only `srt/models/minimax_m3.py:326` sets it `False`).
+
+**So the grouped `dot_scaled` MoE GEMM is real, correct, and general — the
+wrapper around it is not.** Enabling Qwen3-class MoE means plumbing `beta`
+(0 for plain SwiGLU) and either accepting the interleaved layout or de-interleaving
+at load. That is a bounded sglang-side change, not kernel authoring, but it is
+**upstream of Miles**: nothing in this repo can unblock it.
+
+Consequences for the plan:
+
+* **Phase 1 as written is not currently achievable.** Qwen3-30B-A3B MXFP8
+  rollout fails in the first MoE layer. MXFP8 on gfx950 today covers dense
+  layers and M3-shaped MoE.
+* Open question 1 ("MoE-level accuracy and throughput on a real model") is
+  partly answered at the kernel level — 4.62 % on Qwen3 geometry, in band — and
+  still open at the model level.
+* The §1 claim that sglang "already ships native MXFP8 kernels for CDNA4"
+  remains true but was too broad: it holds unconditionally for dense linear, and
+  only for M3's layout and activation for MoE.
 
 ## 1a. Implementation status
 
@@ -172,13 +209,19 @@ Note that the exit criteria an earlier revision assigned to this phase — scale
 confirmed in the disassembly, byte-equality across `random / boundary / zeros / maxes` —
 are already met (§1). They need locking into CI, not establishing.
 
-**Phase 1 — rollout validation.** Serve Qwen3-30B-A3B MXFP8 on MI355X. Confirm the gfx95
-grouped-GEMM MoE kernel is the one actually running rather than a dequantizing runner,
-then measure quality against a BF16 reference and throughput against both BF16 and
-blockwise FP8. Sweep the model's real shapes against the `K % 128` dequantize fallback
-(`mxfp8_amd_gfx95.py:325`).
+**Phase 1 — rollout validation. Blocked on the MoE wrapper (§1b).** Serving
+Qwen3-30B-A3B MXFP8 raises `NotImplementedError` in the first MoE layer, so the
+prerequisite is an sglang-side change: plumb `beta` and accept (or de-interleave) the
+interleaved gate/up layout. Then serve on MI355X, confirm the gfx95 grouped-GEMM kernel
+is the one actually running rather than a dequantizing runner, and measure quality
+against a BF16 reference and throughput against both BF16 and blockwise FP8. Sweep the
+model's real shapes against the `K % 128` dequantize fallback (`mxfp8_amd_gfx95.py:325`).
 *Exit:* MXFP8 serving matches BF16 within expected quantization error, gfx95 MoE path
 confirmed live, throughput characterized.
+
+Until that lands, the reachable subset is a **dense-only** validation: convert with the
+expert layers held in high precision, which exercises the checkpoint format, the loader,
+the gfx95 dense linear kernel, and the weight-sync round trip on a real model.
 
 **Phase 2 — the RL contract (parallel with Phase 1).** W7.
 *Exit:* byte-identical weights across the sync boundary, asserted in CI.

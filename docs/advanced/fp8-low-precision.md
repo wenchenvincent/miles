@@ -240,6 +240,20 @@ sglang supplies the other half: native gfx950 MXFP8 kernels for both dense
 linear and routed MoE, each built on Triton's `tl.dot_scaled`, which lowers to
 `v_mfma_scale_f32_*` on this architecture.
 
+<Warning>
+**MoE models other than MiniMax-M3 do not work yet.** sglang's gfx950 MXFP8 MoE
+kernel is currently specialized to MiniMax-M3: it rejects the interleaved
+gate/up layout every other MoE model uses (`NotImplementedError: native MXFP8
+MoE expects uninterleaved (split) gate/up layout`), and its wrapper hardcodes
+the SwiGLU-OAI `(up + 1)` term. A Qwen3-30B-A3B MXFP8 rollout therefore fails in
+the first MoE layer.
+
+The kernel itself is general — driven with plain-SwiGLU parameters on
+Qwen3-30B-A3B's expert geometry it lands within the expected MXFP8 error band —
+so this is a plumbing gap in the wrapper, not missing kernel work. Until it is
+closed, MXFP8 on AMD is usable for dense layers and M3-shaped MoE only.
+</Warning>
+
 The recipe is wired up on the AMD reference script:
 
 ```bash

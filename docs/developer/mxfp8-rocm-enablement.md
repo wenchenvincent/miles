@@ -115,8 +115,33 @@ padding can align it; it has to be padded per expert. Megatron does exactly that
 mxfp8 recipe that function returns **32** (`megatron/core/fp8_utils.py:170`) —
 the OCP block size, which is all NVIDIA TE needs. ROCm TE demands **128**.
 
-Both observed failures fit precisely: K=928 and K=3104 are both ≡ 0 (mod 32) and
-≡ 32 (mod 128).
+Every observed failure fits: K = 928, 3104, 2144 — all ≡ 0 (mod 32), none ≡ 0
+(mod 128). (The first two were also ≡ 32 (mod 128), which looked like a fixed
+offset until the third sample landed on 96; there is no offset, just 32-alignment.)
+
+**HipKittens does not route around it in this build.** ROCm TE ships an
+alternative MXFP8 GEMM backend — `libkittens_gemm.so` is installed, and
+`libtransformer_engine.so` carries an undefined ref to `kittens_mxfp8_gemm`, so
+dense MXFP8 GEMMs on gfx950 already go through HipKittens rather than hipBLASLt
+(`use_hipkittens = is_gfx950 && !force_hipblaslt`). Two reasons it does not help
+here:
+
+* The K/M/N checks sit **above** the backend dispatch and outside
+  `#ifndef USE_HIPKITTENS_GEMM` — only the bias check is conditional — so the
+  HipKittens path is gated by a constraint attributed to hipBLASLt. If the
+  HipKittens MXFP8 kernel tolerates K%32, that check is over-broad for it, and
+  moving it into the hipBLASLt branch may be the entire fix. Worth raising
+  upstream.
+* A *grouped* HipKittens MXFP8 GEMM exists on TE `dev`
+  (`try_kittens_grouped_mxfp8_gemm`, gfx950-only, env-gated by
+  `NVTE_USE_HIPKITTENS_GROUPED_GEMM`) and targets exactly the failing MoE wgrad —
+  but it postdates the pinned commit: zero grouped symbols in
+  `libkittens_gemm.so`, no `NVTE_USE_HIPKITTENS*` strings anywhere in the build.
+
+The one grouped-GEMM selector this build *does* expose,
+`NVTE_USE_CUTLASS_GROUPED_GEMM=1`, was tried end to end: it parses and reaches
+the trainer (`train_env_vars ... {'NVTE_USE_CUTLASS_GROUPED_GEMM': '1'}`) and the
+assert still fires at K=2144. So on this TE there is no env-level workaround.
 
 **This is a ROCm-only constraint, and it is explicitly temporary.** NVIDIA's
 `common/gemm/cublaslt_gemm.cu` has no K-divisibility check in its MXFP8 branch at
@@ -147,7 +172,14 @@ not wired up the swizzled-scale path. That was not resolved here: a
 wrong and produced no signal. Settling it needs a direct hipBLASLt call
 (`hipblaslt-bench` is not in the image) or the ROCm team.
 
-Two ways out, both upstream of Miles:
+Ways out, in increasing cost — the first is now the most promising, since it
+needs only a pin bump rather than new upstream work:
+
+* **Bump ROCm TE to a `dev` commit carrying `try_kittens_grouped_mxfp8_gemm`,
+  then set `NVTE_USE_HIPKITTENS_GROUPED_GEMM=1`.** That routes the MoE grouped
+  MXFP8 GEMM through HipKittens instead of per-expert hipBLASLt calls, which is
+  where the assert lives. Untested — the path is not in the current build — but
+  `TRANSFORMER_ENGINE_COMMIT` (W1) already exists to try it.
 
 * **ROCm TE relaxes `required_k_multiple` to 32 on gfx950**, once hipBLASLt
   supports swizzled scales there. This is the intended path per the source TODO,

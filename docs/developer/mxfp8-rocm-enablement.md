@@ -135,6 +135,18 @@ hipBLASLt support for MXFP8 GEMM with swizzled scales on gfx950. ROCm also
 requires M and N to be multiples of 16, which NVIDIA does not. There is no env
 override — the choice is arch-derived.
 
+Worth being precise about where the limitation lives, since it decides who to
+file against. The *enforcement* is TE's: `rocm_gemm.cu` raises before hipBLASLt
+is ever called. The *attribution* is TE's comment, and it implicates both
+components ("hipBLASLt **and** TE"). hipBLASLt's own API documents no such rule —
+`HIPBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0` is described as a plain 32-element
+block mode, and "multiple of 128" does not appear in the hipBLASLt repo. So
+either hipBLASLt lacks K%32 MXFP8 kernels on gfx950, or it has them and TE has
+not wired up the swizzled-scale path. That was not resolved here: a
+`torch._scaled_mm` probe failed uniformly, including at K=128, so the harness was
+wrong and produced no signal. Settling it needs a direct hipBLASLt call
+(`hipblaslt-bench` is not in the image) or the ROCm team.
+
 Two ways out, both upstream of Miles:
 
 * **ROCm TE relaxes `required_k_multiple` to 32 on gfx950**, once hipBLASLt

@@ -118,11 +118,28 @@ the OCP block size, which is all NVIDIA TE needs. ROCm TE demands **128**.
 Both observed failures fit precisely: K=928 and K=3104 are both ≡ 0 (mod 32) and
 ≡ 32 (mod 128).
 
+**This is a ROCm-only constraint, and it is explicitly temporary.** NVIDIA's
+`common/gemm/cublaslt_gemm.cu` has no K-divisibility check in its MXFP8 branch at
+all — only data-presence checks — which is why Megatron aligns to 32, the format's
+block size. ROCm's `common/gemm/rocm_gemm.cu` adds one:
+
+```cpp
+const bool is_gfx1250 = cuda::sm_arch() == 125;
+// TODO: Also use 32 for gfx950 once hipBLASLt (and TE) support MXFP8 GEMM with
+// swizzled scales on that architecture.
+const int required_k_multiple = is_gfx1250 ? 32 : 128;
+```
+
+So gfx1250 already takes 32, gfx950 does not, and the TODO names the unblock:
+hipBLASLt support for MXFP8 GEMM with swizzled scales on gfx950. ROCm also
+requires M and N to be multiples of 16, which NVIDIA does not. There is no env
+override — the choice is arch-derived.
+
 Two ways out, both upstream of Miles:
 
-* **ROCm TE relaxes `required_k_multiple` from 128 to 32.** Preferable if the
-  128 is a hipBLASLt tile constraint that can be handled internally — MXFP8's
-  block size is 32, so 128 is stricter than the format requires.
+* **ROCm TE relaxes `required_k_multiple` to 32 on gfx950**, once hipBLASLt
+  supports swizzled scales there. This is the intended path per the source TODO,
+  and it makes the ROCm requirement match NVIDIA's and Megatron's 32.
 * **Megatron makes the align size backend-aware** (128 for mxfp8 on ROCm) *and*
   exposes the padding flag. Note `moe_router_padding_for_quantization` is not a
   CLI argument in `radixark/Megatron-LM@miles-main` — `arguments.py` has no
